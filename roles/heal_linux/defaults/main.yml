@@ -1,0 +1,65 @@
+---
+heal_service_allowlist: "{{ basic_allowed_services | default([]) }}"
+heal_services_to_recover: []
+heal_services_to_force_restart: []
+heal_services_to_reload: []
+heal_service_probes: []
+heal_service_probe_timeout: 5
+heal_flush_name_cache: false
+heal_name_cache_services:
+  - systemd-resolved
+  - nscd
+  - sssd
+heal_restart_time_sync: false
+heal_time_sync_services:
+  - chronyd
+  - chrony
+  - systemd-timesyncd
+heal_time_sync_service_names:
+  - chronyd.service
+  - chrony.service
+  - systemd-timesyncd.service
+heal_firewall_service_names:
+  - firewalld.service
+  - ufw.service
+  - nftables.service
+  - iptables.service
+heal_timer_units: []
+
+heal_cleanup_paths: []
+heal_cleanup_patterns:
+  - "*.tmp"
+  - "*.temp"
+  - "*.old"
+heal_cleanup_age: 7d
+heal_cleanup_recurse: false
+heal_stale_paths: []
+heal_stale_path_min_age_seconds: 3600
+heal_cleanup_old_logs: false
+heal_log_cleanup_paths: []
+heal_log_cleanup_patterns:
+  - "*.gz"
+  - "*.old"
+heal_log_cleanup_age: 30d
+heal_small_file_paths: []
+heal_small_file_max_size: 1k
+
+heal_package_lock_check_paths:
+  - /var/lib/dpkg/lock-frontend
+  - /var/lib/dpkg/lock
+  - /var/lib/apt/lists/lock
+  - /var/cache/apt/archives/lock
+  - /var/run/yum.pid
+  - /var/lib/rpm/.rpm.lock
+heal_package_lock_paths: []
+heal_clean_package_locks: false
+heal_package_lock_min_age_seconds: 3600
+heal_clean_package_cache: false
+heal_package_cache_paths: []
+heal_package_cache_age: 30d
+
+heal_vacuum_journal: false
+heal_journal_vacuum_time: 14d
+heal_drop_caches: false
+heal_run_checks: true
+heal_diagnostic_journal_lines: 50

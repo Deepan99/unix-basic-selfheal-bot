@@ -1,0 +1,12 @@
+---
+- name: Check and self-heal Ubuntu and CentOS hosts
+  hosts: all
+  become: true
+  gather_facts: true
+  roles:
+    - role: heal_common
+      when: heal_action | default('') == 'restart_service'
+    - role: heal_service_basic
+      when: heal_action | default('') == 'restart_service'
+    - role: heal_linux
+      when: heal_action | default('') != 'restart_service'

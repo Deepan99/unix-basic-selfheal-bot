@@ -1,0 +1,7 @@
+---
+---
+basic_heal_dry_run: true
+basic_heal_max_retries: 2
+basic_heal_retry_delay: 10
+basic_allowed_services: []
+basic_allowed_temp_dirs: []

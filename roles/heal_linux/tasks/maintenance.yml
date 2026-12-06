@@ -1,0 +1,238 @@
+---
+- name: Validate enabled maintenance inputs
+  ansible.builtin.assert:
+    that:
+      - not (heal_cleanup_old_logs | bool) or heal_log_cleanup_paths | length > 0
+      - not (heal_clean_package_cache | bool) or ansible_facts.pkg_mgr == 'apt' or ansible_facts.pkg_mgr in ['dnf', 'dnf5', 'yum'] and heal_package_cache_paths | length > 0
+      - not (heal_clean_package_locks | bool) or heal_package_lock_paths | length > 0
+    fail_msg: "Enabled log, package-cache, or package-lock cleanup requires explicit approved paths."
+
+- name: Validate temporary and cache cleanup roots
+  ansible.builtin.assert:
+    that:
+      - >-
+        item == '/tmp' or item.startswith('/tmp/') or
+        item == '/var/tmp' or item.startswith('/var/tmp/') or
+        item == '/var/cache' or item.startswith('/var/cache/') or
+        item == '/root/.cache' or item.startswith('/root/.cache/') or
+        (item is match('^/home/[^/]+/\\.cache(/.*)?$'))
+      - item.split('/') | intersect(['.', '..']) | length == 0
+    fail_msg: "Cleanup path '{{ item }}' is outside the approved temporary/cache roots."
+  loop: "{{ heal_cleanup_paths }}"
+
+- name: Validate aged log cleanup roots
+  ansible.builtin.assert:
+    that:
+      - item == '/var/log' or item.startswith('/var/log/')
+      - item.split('/') | intersect(['.', '..']) | length == 0
+    fail_msg: "Log cleanup path '{{ item }}' must be inside /var/log."
+  loop: "{{ heal_log_cleanup_paths }}"
+  when: heal_cleanup_old_logs | bool
+
+- name: Validate explicitly selected stale paths
+  ansible.builtin.assert:
+    that:
+      - >-
+        item.startswith('/run/') or item.startswith('/var/run/') or
+        item.startswith('/var/lock/') or item.startswith('/tmp/') or
+        item.startswith('/var/tmp/') or item.startswith('/var/spool/')
+      - item.split('/') | intersect(['.', '..']) | length == 0
+    fail_msg: "Stale path '{{ item }}' is outside approved runtime, temp, lock, and spool roots."
+  loop: "{{ heal_stale_paths }}"
+
+- name: Find old files matching allowlisted cleanup patterns
+  ansible.builtin.find:
+    paths: "{{ item }}"
+    patterns: "{{ heal_cleanup_patterns }}"
+    age: "{{ heal_cleanup_age }}"
+    age_stamp: mtime
+    recurse: "{{ heal_cleanup_recurse }}"
+    file_type: file
+  loop: "{{ heal_cleanup_paths }}"
+  register: heal_cleanup_matches
+  when: heal_cleanup_paths | length > 0
+
+- name: Remove matched old allowlisted temporary and cache files
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ heal_cleanup_matches.results | default([]) | map(attribute='files') | flatten }}"
+  when: heal_cleanup_paths | length > 0
+
+- name: Inspect explicitly selected stale paths
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: "{{ heal_stale_paths }}"
+  register: heal_stale_path_stats
+
+- name: Remove explicitly selected old non-directory paths
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: absent
+  loop: "{{ heal_stale_path_stats.results | default([]) }}"
+  when:
+    - item.stat.exists
+    - not (item.stat.isdir | default(false))
+    - (ansible_facts.date_time.epoch | int) - (item.stat.mtime | int) >= heal_stale_path_min_age_seconds
+
+- name: Find aged compressed or rotated logs
+  ansible.builtin.find:
+    paths: "{{ item }}"
+    patterns: "{{ heal_log_cleanup_patterns }}"
+    age: "{{ heal_log_cleanup_age }}"
+    age_stamp: mtime
+    recurse: false
+    file_type: file
+  loop: "{{ heal_log_cleanup_paths }}"
+  register: heal_old_logs
+  when:
+    - heal_cleanup_old_logs | bool
+    - heal_log_cleanup_paths | length > 0
+
+- name: Remove matched aged logs from explicitly selected log directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ heal_old_logs.results | default([]) | map(attribute='files') | flatten }}"
+  when:
+    - heal_cleanup_old_logs | bool
+    - heal_log_cleanup_paths | length > 0
+
+- name: Inspect package-manager lock files without removing them
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: "{{ heal_package_lock_paths }}"
+  register: heal_package_lock_checks
+
+- name: Validate selected package manager lock paths
+  ansible.builtin.assert:
+    that:
+      - item in ['/var/lib/dpkg/lock-frontend', '/var/lib/dpkg/lock', '/var/lib/apt/lists/lock', '/var/cache/apt/archives/lock', '/var/run/yum.pid', '/var/lib/rpm/.rpm.lock']
+    fail_msg: "Package lock cleanup is limited to known apt, dnf, and yum lock paths."
+  loop: "{{ heal_package_lock_paths }}"
+  when: heal_clean_package_locks | bool
+
+- name: Check for active package manager processes before lock cleanup
+  ansible.builtin.command:
+    argv: [ps, -eo, comm=]
+  register: heal_package_process_check
+  changed_when: false
+  when:
+    - heal_clean_package_locks | bool
+    - heal_package_lock_paths | length > 0
+
+- name: Record active package manager processes
+  ansible.builtin.set_fact:
+    heal_active_package_processes: >-
+      {{ (heal_package_process_check.stdout_lines | default([]) | map('trim') | list)
+         | select('in', ['apt', 'apt-get', 'apt.systemd.dai', 'dpkg', 'dpkg-deb', 'dpkg-preconfigu', 'dnf', 'dnf5', 'dnf-automatic', 'yum', 'yum-cron', 'rpm', 'packagekitd', 'unattended-upgr'])
+         | list }}
+  when:
+    - heal_clean_package_locks | bool
+    - heal_package_lock_paths | length > 0
+
+- name: Require idle package managers and old regular lock files
+  ansible.builtin.assert:
+    that:
+      - heal_active_package_processes | length == 0
+      - not item.stat.exists or (item.stat.isreg and (ansible_facts.date_time.epoch | int) - (item.stat.mtime | int) >= heal_package_lock_min_age_seconds)
+    fail_msg: "Refusing package lock cleanup while a package manager is active or a lock file is not old."
+  loop: "{{ heal_package_lock_checks.results | default([]) }}"
+  when:
+    - heal_clean_package_locks | bool
+    - heal_package_lock_paths | length > 0
+
+- name: Remove selected stale package manager lock files
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: absent
+  loop: "{{ heal_package_lock_checks.results | default([]) }}"
+  when:
+    - heal_clean_package_locks | bool
+    - heal_package_lock_paths | length > 0
+    - item.stat.exists
+    - item.stat.isreg
+    - (ansible_facts.date_time.epoch | int) - (item.stat.mtime | int) >= heal_package_lock_min_age_seconds
+
+- name: Clean apt package cache with the package module
+  ansible.builtin.apt:
+    autoclean: true
+    update_cache: false
+  when:
+    - heal_clean_package_cache | bool
+    - ansible_facts.pkg_mgr == 'apt'
+
+- name: Validate selected dnf and yum cache paths
+  ansible.builtin.assert:
+    that:
+      - item == '/var/cache/dnf' or item.startswith('/var/cache/dnf/')
+        or item == '/var/cache/yum' or item.startswith('/var/cache/yum/')
+      - item.split('/') | intersect(['.', '..']) | length == 0
+    fail_msg: "DNF/YUM cache cleanup is limited to /var/cache/dnf and /var/cache/yum."
+  loop: "{{ heal_package_cache_paths }}"
+  when:
+    - heal_clean_package_cache | bool
+    - ansible_facts.pkg_mgr in ['dnf', 'dnf5', 'yum']
+
+- name: Vacuum aged journald entries
+  ansible.builtin.command:
+    argv:
+      - journalctl
+      - "--vacuum-time={{ heal_journal_vacuum_time }}"
+  when: heal_vacuum_journal | bool
+  changed_when: true
+
+- name: Flush dirty buffers before dropping page cache
+  ansible.builtin.command:
+    argv: [sync]
+  when: heal_drop_caches | bool
+  changed_when: false
+
+- name: Drop page cache only when explicitly enabled
+  ansible.builtin.command:
+    argv: [sysctl, -w, vm.drop_caches=3]
+  when: heal_drop_caches | bool
+  changed_when: true
+
+- name: Check selected dnf or yum cache directories
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: "{{ heal_package_cache_paths }}"
+  register: heal_package_cache_path_stats
+  when:
+    - heal_clean_package_cache | bool
+    - ansible_facts.pkg_mgr in ['dnf', 'dnf5', 'yum']
+
+- name: Require selected package cache paths to exist as directories
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isdir
+    fail_msg: "Selected package cache path '{{ item.item }}' is not an existing directory."
+  loop: "{{ heal_package_cache_path_stats.results | default([]) }}"
+  when:
+    - heal_clean_package_cache | bool
+    - ansible_facts.pkg_mgr in ['dnf', 'dnf5', 'yum']
+
+- name: Find old files in explicitly selected dnf or yum caches
+  ansible.builtin.find:
+    paths: "{{ item }}"
+    patterns: "*"
+    age: "{{ heal_package_cache_age }}"
+    age_stamp: mtime
+    recurse: true
+    file_type: file
+  loop: "{{ heal_package_cache_paths }}"
+  register: heal_package_cache_matches
+  when:
+    - heal_clean_package_cache | bool
+    - ansible_facts.pkg_mgr in ['dnf', 'dnf5', 'yum']
+
+- name: Remove aged files from selected dnf or yum caches
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ heal_package_cache_matches.results | default([]) | map(attribute='files') | flatten }}"
+  when:
+    - heal_clean_package_cache | bool
+    - ansible_facts.pkg_mgr in ['dnf', 'dnf5', 'yum']

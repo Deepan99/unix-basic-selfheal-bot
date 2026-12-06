@@ -1,0 +1,15 @@
+---
+- name: Validate supported operating system and init system
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.os_family in ['Debian', 'RedHat']
+      - ansible_facts.service_mgr == 'systemd'
+    fail_msg: "This playbook supports Ubuntu/CentOS hosts running systemd."
+
+- name: Capture pre-heal state
+  ansible.builtin.set_fact:
+    heal_pre_state:
+      captured_at: "{{ ansible_facts.date_time.iso8601 }}"
+      hostname: "{{ ansible_facts.hostname }}"
+      distribution: "{{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}"
+      kernel: "{{ ansible_facts.kernel }}"

@@ -1,0 +1,10 @@
+.cache/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.retry
+*.log
+.ansible/
+.fact_cache/
+vault-password.txt

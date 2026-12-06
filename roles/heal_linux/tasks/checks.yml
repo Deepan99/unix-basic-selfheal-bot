@@ -1,0 +1,136 @@
+---
+- name: Collect service state
+  ansible.builtin.service_facts:
+
+- name: Collect listening TCP and UDP ports
+  community.general.listen_ports_facts:
+
+- name: Check reboot-required markers
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /var/run/reboot-required
+    - /run/reboot-required
+  register: heal_reboot_markers
+
+- name: Check process limits file availability
+  ansible.builtin.stat:
+    path: /proc/1/limits
+  register: heal_process_limits_stat
+
+- name: Read current process limits
+  ansible.builtin.slurp:
+    src: /proc/1/limits
+  register: heal_process_limits
+  when: heal_process_limits_stat.stat.exists
+
+- name: Check configured limits file availability
+  ansible.builtin.stat:
+    path: /etc/security/limits.conf
+  register: heal_limits_conf_stat
+
+- name: Read configured limits
+  ansible.builtin.slurp:
+    src: /etc/security/limits.conf
+  register: heal_limits_conf
+  when: heal_limits_conf_stat.stat.exists
+
+- name: Check package manager lock paths without removing them
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: "{{ heal_package_lock_check_paths }}"
+  register: heal_package_lock_checks
+
+- name: Check inode usage
+  ansible.builtin.command:
+    argv: [df, -iP]
+  register: heal_inode_usage
+  changed_when: false
+
+- name: Inspect process states for zombie processes
+  ansible.builtin.command:
+    argv: [ps, -eo, stat=,ppid=,pid=,comm=]
+  register: heal_process_state
+  changed_when: false
+
+- name: Identify zombie processes without attempting to terminate them
+  ansible.builtin.set_fact:
+    heal_zombie_processes: >-
+      {{ (heal_process_state.stdout_lines | default([]))
+         | select('match', '^\\s*Z')
+         | list }}
+
+- name: Check for small-file accumulation in selected paths
+  ansible.builtin.find:
+    paths: "{{ item }}"
+    size: "-{{ heal_small_file_max_size }}"
+    recurse: true
+    file_type: file
+  loop: "{{ heal_small_file_paths }}"
+  register: heal_small_file_checks
+  when: heal_small_file_paths | length > 0
+
+- name: Inspect configured systemd timers
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+  loop: "{{ heal_timer_units }}"
+  register: heal_timer_checks
+  when: heal_timer_units | length > 0
+
+- name: Derive service and firewall health facts
+  ansible.builtin.set_fact:
+    heal_failed_services: >-
+      {{ ansible_facts.services | dict2items
+         | selectattr('value.state', 'equalto', 'failed')
+         | map(attribute='key')
+         | list }}
+    heal_firewall_services: >-
+      {{ ansible_facts.services | dict2items
+         | selectattr('key', 'in', heal_firewall_service_names)
+         | list }}
+    heal_time_sync_services_state: >-
+      {{ ansible_facts.services | dict2items
+         | selectattr('key', 'in', heal_time_sync_service_names)
+         | list }}
+
+- name: Report health-check results
+  ansible.builtin.debug:
+    msg:
+      failed_services: "{{ heal_failed_services }}"
+      filesystems: "{{ ansible_facts.mounts | default([]) }}"
+      inode_usage: "{{ heal_inode_usage.stdout | default('') }}"
+      listeners_tcp: "{{ ansible_facts.tcp_listen | default([]) }}"
+      listeners_udp: "{{ ansible_facts.udp_listen | default([]) }}"
+      interfaces: "{{ ansible_facts.interfaces | default([]) }}"
+      addresses: "{{ ansible_facts.all_ipv4_addresses | default([]) }}"
+      default_route: "{{ ansible_facts.default_ipv4 | default({}) }}"
+      firewall_services: "{{ heal_firewall_services }}"
+      time_sync_services: "{{ heal_time_sync_services_state }}"
+      reboot_markers: "{{ heal_reboot_markers.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+      process_limits: "{{ heal_process_limits.content | default('') | b64decode }}"
+      configured_limits: "{{ heal_limits_conf.content | default('') | b64decode }}"
+      package_manager_lock_paths_present: "{{ heal_package_lock_checks.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+      zombie_processes: "{{ heal_zombie_processes }}"
+      process_table: "{{ heal_process_state.stdout | default('') }}"
+      configured_timers: "{{ heal_timer_checks.results | default([]) }}"
+      small_file_counts: "{{ heal_small_file_checks.results | default([]) | map(attribute='matched') | list }}"
+  changed_when: false
+
+- name: Save pre-heal health snapshot
+  ansible.builtin.set_fact:
+    heal_pre_health:
+      failed_services: "{{ heal_failed_services }}"
+      filesystems: "{{ ansible_facts.mounts | default([]) }}"
+      inode_usage: "{{ heal_inode_usage.stdout | default('') }}"
+      listeners_tcp: "{{ ansible_facts.tcp_listen | default([]) }}"
+      listeners_udp: "{{ ansible_facts.udp_listen | default([]) }}"
+      default_route: "{{ ansible_facts.default_ipv4 | default({}) }}"
+
+- name: Report no service recovery required
+  ansible.builtin.debug:
+    msg: "No requested service recovery was needed."
+  when:
+    - heal_failed_services | length == 0
+    - heal_services_to_recover | length == 0
+    - heal_service_probes | length == 0
+  changed_when: false

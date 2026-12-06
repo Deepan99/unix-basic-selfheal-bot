@@ -1,0 +1,74 @@
+---
+- name: Collect current service facts
+  ansible.builtin.service_facts:
+
+- name: Validate targeted service restart request
+  ansible.builtin.assert:
+    that:
+      - target_service is defined
+      - (target_service | default('')) in basic_allowed_services
+      - (target_service | default('')) in ansible_facts.services or ((target_service | default('')) + '.service') in ansible_facts.services
+    fail_msg: "Service '{{ target_service | default('undefined') }}' is not in basic_allowed_services."
+
+- name: Capture current service state before remediation
+  ansible.builtin.set_fact:
+    pre_svc_state: >-
+      {{ ansible_facts.services.get(
+           target_service + '.service',
+           ansible_facts.services.get(target_service, {})
+         ) }}
+
+- name: Remediate and verify service state
+  block:
+    - name: Restart target service on CentOS or Ubuntu
+      ansible.builtin.systemd_service:
+        name: "{{ target_service }}"
+        state: restarted
+        daemon_reload: false
+      register: svc_restart_res
+      retries: "{{ basic_heal_max_retries }}"
+      delay: "{{ basic_heal_retry_delay }}"
+      until: svc_restart_res is not failed
+      when: not (basic_heal_dry_run | bool)
+
+    - name: Report that service restart was skipped in dry-run mode
+      ansible.builtin.debug:
+        msg: "Dry-run enabled; '{{ target_service }}' was not restarted."
+      when: basic_heal_dry_run | bool
+
+    - name: Collect service facts after restart
+      ansible.builtin.service_facts:
+      when:
+        - not (basic_heal_dry_run | bool)
+        - not ansible_check_mode
+
+    - name: Capture post-restart service state
+      ansible.builtin.set_fact:
+        post_svc_state: >-
+          {{ ansible_facts.services.get(
+               target_service + '.service',
+               ansible_facts.services.get(target_service, {})
+             ) }}
+      when:
+        - not (basic_heal_dry_run | bool)
+        - not ansible_check_mode
+
+    - name: Verify service is running after remediation
+      ansible.builtin.assert:
+        that:
+          - post_svc_state.state | default('unknown') == 'running'
+        fail_msg: "Service '{{ target_service }}' is not running after remediation."
+      when:
+        - not (basic_heal_dry_run | bool)
+        - not ansible_check_mode
+
+  rescue:
+    - name: Report service failure with captured Ansible context
+      ansible.builtin.fail:
+        msg: >
+          Basic self-heal failed for service '{{ target_service }}' on {{ inventory_hostname }}
+          (Ticket: {{ ticket_id | default('not provided') }}).
+          Failed task: {{ ansible_failed_task.name | default('unknown task') }}.
+          Error: {{ ansible_failed_result.msg | default('no error details') }}.
+          Pre-state: {{ pre_svc_state | default({}) }}.
+          Post-state: {{ post_svc_state | default({}) }}.

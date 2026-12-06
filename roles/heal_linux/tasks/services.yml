@@ -1,0 +1,95 @@
+---
+- name: Collect current service state
+  ansible.builtin.service_facts:
+
+- name: Validate every requested service is allowlisted
+  ansible.builtin.assert:
+    that:
+      - (heal_services_to_recover + heal_services_to_force_restart + heal_services_to_reload + (heal_service_probes | map(attribute='service') | list) + (heal_name_cache_services if heal_flush_name_cache else []) + (heal_time_sync_services if heal_restart_time_sync else [])) | unique | difference(heal_service_allowlist) | length == 0
+    fail_msg: "A requested service action includes a service outside heal_service_allowlist."
+
+- name: Validate health probe definitions
+  ansible.builtin.assert:
+    that:
+      - item.service is defined
+      - item.url is defined
+      - item.url is match('^https?://')
+    fail_msg: "Each health probe must define an allowlisted service and an HTTP(S) URL."
+  loop: "{{ heal_service_probes }}"
+
+- name: Validate explicitly requested services exist
+  ansible.builtin.assert:
+    that:
+      - item in ansible_facts.services or (item + '.service') in ansible_facts.services
+    fail_msg: "Requested systemd service '{{ item }}' was not found on {{ inventory_hostname }}."
+  loop: "{{ (heal_services_to_recover + heal_services_to_force_restart + heal_services_to_reload + (heal_service_probes | map(attribute='service') | list) + (heal_name_cache_services | intersect(heal_service_allowlist) if heal_flush_name_cache else []) + (heal_time_sync_services | intersect(heal_service_allowlist) if heal_restart_time_sync else [])) | unique }}"
+
+- name: Probe configured service and exporter health endpoints
+  ansible.builtin.uri:
+    url: "{{ item.url }}"
+    method: GET
+    status_code: 200
+    return_content: false
+    timeout: "{{ heal_service_probe_timeout }}"
+  loop: "{{ heal_service_probes }}"
+  register: heal_service_probe_results
+  failed_when: false
+  changed_when: false
+
+- name: Select services with failed health probes
+  ansible.builtin.set_fact:
+    heal_probe_failed_services: >-
+      {{ (heal_service_probe_results.results | default([]))
+         | rejectattr('status', 'equalto', 200)
+         | map(attribute='item.service')
+         | unique
+         | list }}
+
+- name: Restart stopped services and services with failed health probes
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: restarted
+  loop: "{{ (heal_services_to_recover + heal_probe_failed_services) | unique }}"
+  when:
+    - item in ansible_facts.services or (item + '.service') in ansible_facts.services
+    - item in heal_probe_failed_services
+      or (ansible_facts.services.get(item + '.service', ansible_facts.services.get(item, {})).state | default('stopped')) != 'running'
+
+- name: Restart explicitly selected unresponsive services
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: restarted
+  loop: "{{ heal_services_to_force_restart | difference(heal_services_to_recover + heal_probe_failed_services) | unique }}"
+
+- name: Reload service configuration
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: reloaded
+  loop: "{{ heal_services_to_reload | unique }}"
+
+- name: Flush selected name-service caches by restarting their allowlisted services
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: restarted
+  loop: "{{ heal_name_cache_services | intersect(heal_service_allowlist) | unique }}"
+  when: heal_flush_name_cache | bool
+
+- name: Restart selected time synchronization service
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: restarted
+  loop: "{{ heal_time_sync_services | intersect(heal_service_allowlist) | unique }}"
+  when:
+    - heal_restart_time_sync | bool
+    - item in ansible_facts.services or (item + '.service') in ansible_facts.services
+
+- name: Repeat health probes after recovery
+  ansible.builtin.uri:
+    url: "{{ item.url }}"
+    method: GET
+    status_code: 200
+    return_content: false
+    timeout: "{{ heal_service_probe_timeout }}"
+  loop: "{{ heal_service_probes }}"
+  register: heal_post_probe_results
+  changed_when: false

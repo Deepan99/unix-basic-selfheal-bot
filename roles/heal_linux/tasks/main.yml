@@ -1,0 +1,79 @@
+---
+- name: Run module-based self-heal workflow
+  block:
+    - name: Validate platform and capture baseline state
+      ansible.builtin.import_role:
+        name: heal_common
+
+    - name: Run read-only health checks
+      ansible.builtin.import_tasks: checks.yml
+      when: heal_run_checks | bool
+
+    - name: Apply allowlisted service recovery
+      ansible.builtin.import_tasks: services.yml
+
+    - name: Apply explicitly enabled maintenance
+      ansible.builtin.import_tasks: maintenance.yml
+
+    - name: Collect post-heal service facts
+      ansible.builtin.service_facts:
+
+    - name: Verify recovered services are active
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+      loop: "{{ (heal_services_to_recover + heal_services_to_force_restart + heal_probe_failed_services) | unique }}"
+      register: heal_post_service_checks
+      failed_when: (heal_post_service_checks.status.ActiveState | default('unknown')) != 'active'
+
+    - name: Verify post-heal inode usage
+      ansible.builtin.command:
+        argv: [df, -iP]
+      register: heal_post_inode_usage
+      changed_when: false
+
+    - name: Capture post-heal state
+      ansible.builtin.set_fact:
+        heal_post_state:
+          captured_at: "{{ ansible_facts.date_time.iso8601 }}"
+          hostname: "{{ ansible_facts.hostname }}"
+          distribution: "{{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}"
+          failed_services: >-
+            {{ ansible_facts.services | dict2items
+               | selectattr('value.state', 'equalto', 'failed')
+               | map(attribute='key')
+               | list }}
+          filesystems: "{{ ansible_facts.mounts | default([]) }}"
+          inode_usage: "{{ heal_post_inode_usage.stdout | default('') }}"
+
+    - name: Report self-heal summary
+      ansible.builtin.debug:
+        msg:
+          - "Pre-heal: {{ heal_pre_state }}"
+          - "Pre-heal health: {{ heal_pre_health | default('checks disabled') }}"
+          - "Post-heal: {{ heal_post_state }}"
+          - "Requested recoveries: {{ heal_services_to_recover + heal_probe_failed_services }}"
+          - "Requested reloads: {{ heal_services_to_reload }}"
+      changed_when: false
+  rescue:
+    - name: Capture recent journal errors after a failed heal
+      ansible.builtin.command:
+        argv:
+          - journalctl
+          - -p
+          - err
+          - -n
+          - "{{ heal_diagnostic_journal_lines | string }}"
+          - --no-pager
+      register: heal_failure_journal
+      changed_when: false
+      failed_when: false
+
+    - name: Report failure with captured pre-heal context
+      ansible.builtin.fail:
+        msg: >-
+          Self-heal failed on {{ inventory_hostname }} at
+          {{ ansible_failed_task.name | default('unknown task') }}:
+          {{ ansible_failed_result.msg | default('no error details') }}.
+          Pre-heal state: {{ heal_pre_state | default({}) }}.
+          Pre-heal health: {{ heal_pre_health | default({}) }}.
+          Recent journal errors: {{ heal_failure_journal.stdout | default('unavailable') }}.
